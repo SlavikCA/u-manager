@@ -299,6 +299,12 @@ a:hover {
   width: 100%;
 }
 
+.btn:disabled,
+.btn[disabled] {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
 .btn-group {
   display: flex;
   gap: 0.5rem;
@@ -352,6 +358,11 @@ a:hover {
 .status-badge.status-used {
   background-color: #dbeafe;
   color: #1e40af;
+}
+
+.status-badge.status-pending {
+  background-color: #fef3c7;
+  color: #92400e;
 }
 
 .status-badge.status-available {

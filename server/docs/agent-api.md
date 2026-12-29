@@ -127,7 +127,7 @@ Send periodic heartbeat to report status and receive pending commands. **Should 
 | is_local | boolean | Account lives in `/etc/passwd` (an account from a directory such as SSSD/LDAP/Authentik reports `false`) |
 | is_locked | boolean | Local account: locked state from `passwd -S`. Directory account: whether this machine denies its logins through the sssd deny list |
 | is_logged_in | boolean | Whether user has active sessions |
-| logged_in_at | integer | Epoch seconds of the current session's login time (from `who`). Omitted when the user is not logged in |
+| logged_in_at | integer | Epoch seconds of the user's earliest user-class session login time (from systemd-logind). Omitted when the user is not logged in |
 
 **Success Response (200):**
 ```json
@@ -189,6 +189,7 @@ Report the result of executing a command.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | success | boolean | Yes | Whether command executed successfully |
+| in_progress | boolean | No | The command succeeded but its effect is still completing; the server waits for a heartbeat to confirm (used by `logout_user`) |
 | message | string | No | Success message |
 | error | string | No | Error message if failed |
 
@@ -272,9 +273,14 @@ other account's sessions running.
 }
 ```
 
-**Recommended Linux command:**
+**Recommended Linux commands:**
 ```bash
 loginctl terminate-user <username>
+
+# Terminate-user returns before a slow desktop session has drained.
+# Find the user's remaining user-class sessions and force-kill them:
+loginctl show-session <ids...> -p Id -p Name -p Class -p State
+loginctl kill-session --signal=SIGKILL --kill-whom=all <session-ids...>
 ```
 
 logind terminates the user's sessions, whatever they are (the desktop session on
@@ -284,6 +290,11 @@ the user's uid (`pkill -KILL -u username`) is not equivalent: it also reaches
 processes outside any session and can leave a session allocated. A user who is
 not logged in has no session to terminate; logind reports that as "not logged in
 or lingering", which is not an error.
+
+Report the result with `"in_progress": true` when sessions are still closing.
+The server keeps the command active ("Logging out...") until a later heartbeat
+stops reporting the user as logged in; if that does not happen within 120
+seconds the command is marked failed.
 
 ---
 
@@ -303,14 +314,19 @@ or lingering", which is not an error.
 ```
 every 10 seconds:
     1. Gather system information:
-       - Get current desktop user (check display manager or `who`)
+       - Enumerate logind sessions with `loginctl list-sessions --json=short`
+         and `loginctl show-session <ids...> -p Id -p Name -p Class -p Type -p Display -p State -p Timestamp`
+       - Get current desktop user from the most recent graphical user session
+         (`Class` starting with `user`, `Type` x11/wayland/mir, `Display` set;
+         greeters and per-user managers are excluded)
        - Get list of users with UID >= 1000 from NSS (`getent passwd`), which
          includes accounts from remote directories (SSSD/LDAP, e.g. Authentik).
          Leave out accounts whose name starts with `service`: those are the
          machine's own, and they are not managed from the app
        - Local accounts: check lock status with `passwd -S`
        - Directory accounts: check the sssd deny list (see below)
-       - Check login status for each user (who, w, or loginctl)
+       - Check login status for each user from the same logind user-class
+         sessions (desktop, SSH, tty)
     
     2. Send POST /api/agent/heartbeat
     
@@ -370,26 +386,28 @@ disabling it here does not stop its other logins (SSO, other hosts).
 ### Getting Current Desktop User
 
 ```bash
-# Method 1: Check who is on display :0
-who | grep ':0' | awk '{print $1}'
-
-# Method 2: Using loginctl (systemd)
-loginctl list-sessions --no-legend | while read session uid user seat tty; do
-  if [ "$seat" = "seat0" ]; then
-    echo $user
-    break
-  fi
+# User-class sessions with a display, most recent login first.
+# Do not use `who`: Debian 13 has no utmp and coreutils synthesises SSH
+# lines and the greeter from logind in a format that is easy to misparse.
+for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+  class=$(loginctl show-session "$id" -p Class --value)
+  type=$(loginctl show-session "$id" -p Type --value)
+  display=$(loginctl show-session "$id" -p Display --value)
+  case "$class:$type" in
+    user*:x11|user*:wayland|user*:mir) [ -n "$display" ] && echo "$id $display" ;;
+  esac
 done
 ```
 
 ### Checking if User is Logged In
 
 ```bash
-# Check if user has any sessions
-who | grep -q "^username " && echo "logged in"
-
-# Or using loginctl
-loginctl list-users --no-legend | grep -q "username"
+# Any user-class session (desktop, SSH, tty) counts; greeters and managers do not.
+for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+  class=$(loginctl show-session "$id" -p Class --value)
+  name=$(loginctl show-session "$id" -p Name --value)
+  case "$class" in user*) [ "$name" = "username" ] && echo "logged in" ;; esac
+done
 ```
 
 ---

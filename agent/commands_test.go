@@ -22,8 +22,18 @@ func stubRunCommand(t *testing.T, out string, err error) *[]string {
 	return &calls
 }
 
+// stubLoginSessions replaces logind session discovery, so the logout tests do
+// not depend on sessions on the host running the tests.
+func stubLoginSessions(t *testing.T, sessions []loginSession) {
+	t.Helper()
+	previous := getLoginSessions
+	getLoginSessions = func() []loginSession { return sessions }
+	t.Cleanup(func() { getLoginSessions = previous })
+}
+
 func TestRunLogoutUserTerminatesSessions(t *testing.T) {
 	calls := stubRunCommand(t, "", nil)
+	stubLoginSessions(t, nil)
 
 	result := runLogoutUser("alice")
 
@@ -32,6 +42,42 @@ func TestRunLogoutUserTerminatesSessions(t *testing.T) {
 	}
 	if !result.Success {
 		t.Fatalf("want success, got %+v", result)
+	}
+	if result.InProgress {
+		t.Errorf("no sessions remain, so the logout should be complete: %+v", result)
+	}
+	if !strings.Contains(result.Message, "alice") {
+		t.Errorf("message %q should name the user", result.Message)
+	}
+}
+
+// A session that is still closing after terminate-user is force-killed and the
+// command stays in progress until the next heartbeat confirms the user is gone.
+func TestRunLogoutUserForceKillsRemainingSessions(t *testing.T) {
+	calls := stubRunCommand(t, "", nil)
+	stubLoginSessions(t, []loginSession{
+		{ID: "c1", Username: "lightdm", Class: "greeter", Type: "x11", Display: ":2", State: "active"},
+		{ID: "c2", Username: "alice", Class: "user", Type: "x11", Display: ":0", State: "closing"},
+		{ID: "37", Username: "alice", Class: "user", Type: "tty", State: "closing"},
+		{ID: "3", Username: "alice", Class: "manager", State: "active"},
+	})
+
+	result := runLogoutUser("alice")
+
+	want := []string{
+		"loginctl terminate-user alice",
+		"loginctl kill-session --signal=SIGKILL --kill-whom=all c2 37",
+	}
+	if len(*calls) != len(want) {
+		t.Fatalf("commands = %v, want %v", *calls, want)
+	}
+	for i := range want {
+		if (*calls)[i] != want[i] {
+			t.Fatalf("command %d = %q, want %q", i, (*calls)[i], want[i])
+		}
+	}
+	if !result.Success || !result.InProgress {
+		t.Fatalf("want an in-progress success, got %+v", result)
 	}
 	if !strings.Contains(result.Message, "alice") {
 		t.Errorf("message %q should name the user", result.Message)
@@ -79,6 +125,7 @@ func TestRunLogoutUserUnknownUser(t *testing.T) {
 // on the machine is touched.
 func TestExecuteRefusesServiceAccounts(t *testing.T) {
 	calls := stubRunCommand(t, "", nil)
+	stubLoginSessions(t, nil)
 
 	for _, cmd := range []Command{
 		{ID: 1, Type: "disable_user", TargetUser: "service"},
@@ -101,6 +148,7 @@ func TestExecuteRefusesServiceAccounts(t *testing.T) {
 
 func TestExecuteRunsCommandsForManagedUsers(t *testing.T) {
 	calls := stubRunCommand(t, "", nil)
+	stubLoginSessions(t, nil)
 
 	result := execute(Command{ID: 4, Type: "logout_user", TargetUser: "alice"})
 

@@ -81,6 +81,13 @@ router.post('/heartbeat', agentAuth, (req, res) => {
   // Sync users if provided
   if (users && Array.isArray(users)) {
     User.syncUsers(computer.id, users);
+
+    // A logout is complete only when the agent stops reporting the user as
+    // logged in; confirmation arrives in a later heartbeat.
+    const loggedInUsers = new Set(
+      users.filter(user => user.is_logged_in).map(user => user.username)
+    );
+    Command.reconcileLogoutCommands(computer.id, loggedInUsers);
   }
 
   // Get pending commands for this computer
@@ -105,7 +112,7 @@ router.post('/heartbeat', agentAuth, (req, res) => {
 // POST /api/agent/commands/:id/result - Report command execution result
 router.post('/commands/:id/result', agentAuth, (req, res) => {
   const commandId = req.params.id;
-  const { success, error, message } = req.body;
+  const { success, error, message, in_progress } = req.body;
   
   const command = Command.findById(commandId);
 
@@ -122,7 +129,11 @@ router.post('/commands/:id/result', agentAuth, (req, res) => {
   }
 
   if (success) {
-    Command.markCompleted(commandId, message || 'Success');
+    if (in_progress) {
+      Command.markInProgress(commandId, message || 'In progress');
+    } else {
+      Command.markCompleted(commandId, message || 'Success');
+    }
     
     // If it was a disable/enable command, update user status
     if (command.command_type === Command.TYPES.DISABLE_USER) {

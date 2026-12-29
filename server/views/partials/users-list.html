@@ -14,6 +14,7 @@
   </thead>
   <tbody>
     {% for user in computer.users %}
+    {% set loggingOut = activeLogoutUsers and activeLogoutUsers[user.username] %}
     <tr class="{% if user.is_locked %}row-locked{% endif %}">
       <td>
         <div class="user-cell">
@@ -51,7 +52,15 @@
               </button>
             {% endif %}
 
-            {% if user.is_logged_in or computer.current_user == user.username %}
+            {% if loggingOut %}
+              <button
+                class="btn btn-sm btn-danger"
+                disabled
+                title="Logout requested; waiting for the session to close"
+              >
+                Logging out&hellip;
+              </button>
+            {% elif user.is_logged_in or computer.current_user == user.username %}
               <button
                 class="btn btn-sm btn-danger"
                 hx-post="/computers/{{ computer.id }}/user/{{ user.username }}/logout"
@@ -68,7 +77,11 @@
         {% endif %}
       </td>
       <td>
-        {% if user.is_locked %}
+        {% if loggingOut %}
+          <span class="status-badge status-pending">
+            <span>◌ Logging out&hellip;</span>
+          </span>
+        {% elif user.is_locked %}
           <span class="status-badge status-locked">
             {% if user.is_local %}🔒 Locked{% else %}🔒 Denied{% endif %}
           </span>
@@ -89,15 +102,16 @@
 </table>
 {% endif %}
 
-{% if pendingCommands.length > 0 %}
+{% if activeCommands and activeCommands.length > 0 %}
 <div class="pending-commands">
-  <h4>Pending Commands</h4>
+  <h4>Commands in Progress</h4>
   <ul>
-    {% for cmd in pendingCommands %}
+    {% for cmd in activeCommands %}
     <li>
       <span class="badge badge-info">{{ cmd.command_type }}</span>
       {{ cmd.target_user }}
-      <span class="text-muted">({{ cmd.status }})</span>
+      <span class="text-muted">({{ cmd.status | replace("_", " ") }})</span>
+      {% if cmd.result %}<span class="text-muted">{{ cmd.result }}</span>{% endif %}
     </li>
     {% endfor %}
   </ul>

@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -23,43 +22,35 @@ import (
 var consoleShotScript string
 
 type graphicalSession struct {
-	username string
-	display  string
-	date     string // raw date string for sorting
+	username  string
+	display   string
+	loginTime time.Time
 }
 
-// getGraphicalSessions parses `who` output for entries with (:<N>) displays,
-// returning sessions sorted by most recent first.
+// getGraphicalSessions returns logind user sessions with an X/Wayland display,
+// sorted by most recent login first. Greeters and per-user managers are not
+// user sessions and are excluded; otherwise the login screen would become the
+// desktop user and screenshot target.
 func getGraphicalSessions() []graphicalSession {
-	out, err := exec.Command("who").Output()
-	if err != nil {
-		return nil
-	}
+	return graphicalSessionsFromLogin(getLoginSessions())
+}
 
-	displayRe := regexp.MustCompile(`\(:(\d+)\)`)
+func graphicalSessionsFromLogin(loginSessions []loginSession) []graphicalSession {
 	var sessions []graphicalSession
-
-	for _, line := range strings.Split(string(out), "\n") {
-		matches := displayRe.FindStringSubmatch(line)
-		if matches == nil {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
+	for _, session := range loginSessions {
+		if !session.isGraphical() {
 			continue
 		}
 		sessions = append(sessions, graphicalSession{
-			username: fields[0],
-			display:  ":" + matches[1],
-			date:     strings.Join(fields[2:len(fields)-1], " "),
+			username:  session.Username,
+			display:   session.Display,
+			loginTime: session.LoginTime,
 		})
 	}
 
-	// Sort by date descending (most recent first)
-	sort.Slice(sessions, func(i, j int) bool {
-		return sessions[i].date > sessions[j].date
+	sort.SliceStable(sessions, func(i, j int) bool {
+		return sessions[i].loginTime.After(sessions[j].loginTime)
 	})
-
 	return sessions
 }
 
@@ -78,7 +69,7 @@ func setXauthForUser(username string) {
 func captureScreenshot() ([]byte, error) {
 	sessions := getGraphicalSessions()
 	if len(sessions) == 0 {
-		return nil, fmt.Errorf("no graphical sessions found in 'who' output")
+		return nil, fmt.Errorf("no graphical user sessions found")
 	}
 
 	for _, sess := range sessions {

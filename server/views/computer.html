@@ -50,8 +50,8 @@
   <div class="card-header">
     <h2>Users</h2>
     <div class="card-actions">
-      {% if pendingCommands.length > 0 %}
-      <span class="badge badge-warning">{{ pendingCommands.length }} pending command(s)</span>
+      {% if activeCommands.length > 0 %}
+      <span class="badge badge-warning">{{ activeCommands.length }} command(s) in progress</span>
       {% endif %}
       <span class="text-muted">Auto-refresh: 10s</span>
     </div>

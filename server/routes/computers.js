@@ -6,12 +6,23 @@ const Command = require('../models/Command');
 const AuditLog = require('../models/AuditLog');
 const screenshotStore = require('../screenshotStore');
 
+// Map of username -> active logout command, so the user row shows a disabled
+// "Logging out..." button until the heartbeat confirms the session is gone.
+function findActiveLogoutUsers(computerId) {
+  const logouts = Object.create(null);
+  for (const cmd of Command.findActiveLogoutsByComputerId(computerId)) {
+    logouts[cmd.target_user] = cmd;
+  }
+  return logouts;
+}
+
 // The users panel is re-rendered by HTMX after every action and every 10s, so it
-// always carries the pending commands and the recent failures of the computer.
+// always carries the active commands and the recent failures of the computer.
 function renderUsersList(res, computerId) {
   return res.render('partials/users-list.html', {
     computer: Computer.getWithUsers(computerId),
-    pendingCommands: Command.findPendingByComputerId(computerId),
+    activeCommands: Command.findActiveByComputerId(computerId),
+    activeLogoutUsers: findActiveLogoutUsers(computerId),
     recentFailures: Command.findRecentFailures(computerId)
   });
 }
@@ -27,13 +38,15 @@ router.get('/:id', (req, res) => {
     });
   }
   
-  const pendingCommands = Command.findPendingByComputerId(computer.id);
+  const activeCommands = Command.findActiveByComputerId(computer.id);
+  const activeLogoutUsers = findActiveLogoutUsers(computer.id);
   const activeRestartCommand = Command.findActiveRestartByComputerId(computer.id);
   const recentFailures = Command.findRecentFailures(computer.id);
   
   res.render('computer.html', {
     computer,
-    pendingCommands,
+    activeCommands,
+    activeLogoutUsers,
     activeRestartCommand,
     recentFailures,
     title: computer.hostname
@@ -208,17 +221,20 @@ router.post('/:id/user/:username/logout', (req, res) => {
     });
   }
   
-  // Create logout command
-  Command.create(computer.id, Command.TYPES.LOGOUT_USER, user.username);
-  
-  // Log the action
-  AuditLog.log(
-    req.session.user.id,
-    req.session.user.username,
-    AuditLog.ACTIONS.LOGOUT_USER,
-    computer.hostname,
-    user.username
-  );
+  // One logout at a time per user: a second click while the first is still
+  // closing is a no-op instead of queueing a duplicate terminate-user.
+  if (!Command.findActiveLogoutByComputerAndUser(computer.id, user.username)) {
+    Command.create(computer.id, Command.TYPES.LOGOUT_USER, user.username);
+
+    // Log the action
+    AuditLog.log(
+      req.session.user.id,
+      req.session.user.username,
+      AuditLog.ACTIONS.LOGOUT_USER,
+      computer.hostname,
+      user.username
+    );
+  }
   
   // Return updated users list for HTMX
   if (req.headers['hx-request']) {

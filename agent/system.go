@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/url"
@@ -51,8 +49,15 @@ func isServiceAccount(username string) bool {
 //	            deny list (a directory account has no local shadow entry, so
 //	            passwd -S cannot answer for it).
 func getUsers() []UserInfo {
+	return getUsersFromSessions(getLoginSessions())
+}
+
+// getUsersFromSessions builds the user list from one logind snapshot, so a
+// heartbeat does not query logind twice (once for users, once for the desktop
+// user).
+func getUsersFromSessions(sessions []loginSession) []UserInfo {
 	denied := deniedUsernames()
-	users := buildUsers(nssPasswdEntries(), localUIDs(), denied, getLoggedInUsers())
+	users := buildUsers(nssPasswdEntries(), localUIDs(), denied, loggedInUsersFromSessions(sessions))
 
 	// A denied account can be missing from the NSS enumeration (it is filtered by
 	// nsswitch, or by sssd's filter_users). Look those up one by one so they keep
@@ -144,7 +149,9 @@ func buildUsers(entries []string, localAccounts map[string]int, denied map[strin
 		}
 		if loginTime, ok := loggedInUsers[username]; ok {
 			user.IsLoggedIn = true
-			user.LoggedInAt = loginTime.Unix()
+			if !loginTime.IsZero() {
+				user.LoggedInAt = loginTime.Unix()
+			}
 		}
 
 		previous, seen := index[username]
@@ -261,69 +268,13 @@ func isUserLocked(username string) bool {
 	return false
 }
 
-// getLoggedInUsers returns the earliest login time per user from `who` output.
-// GNU coreutils `who` prints the login time as "YYYY-MM-DD HH:MM" for ISO
-// locales and "Mon DD HH:MM" (year omitted) otherwise, so both forms are
-// parsed; the year is assumed to be the current one for the short form.
-// LC_ALL is pinned to C.UTF-8 for a stable format across hosts, and times
-// are parsed in the machine's local timezone since `who` prints local time
-// without a zone offset.
+// getLoggedInUsers returns the earliest login time per user from systemd-logind
+// sessions. Parsing `who` is avoided because Debian 13 has no utmp: coreutils
+// synthesizes its output from logind and mangles SSH lines plus the greeter is
+// indistinguishable from a real login. Session classes make that split
+// explicit and match the source loginctl terminate-user acts on.
 func getLoggedInUsers() map[string]time.Time {
-	cmd := exec.Command("who")
-	cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil
-	}
-	return parseLoggedInUsers(strings.NewReader(string(out)))
-}
-
-func parseLoggedInUsers(r io.Reader) map[string]time.Time {
-	result := make(map[string]time.Time)
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		line := scanner.Text()
-		// GDM greeter entry: timestamp is when the login screen appeared,
-		// not when a user logged in.
-		if strings.Contains(line, "(login screen)") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 4 || fields[0] == "reboot" {
-			continue
-		}
-		t, ok := parseLoginTime(fields)
-		if !ok {
-			continue
-		}
-		if prev, ok := result[fields[0]]; !ok || t.Before(prev) {
-			result[fields[0]] = t
-		}
-	}
-	return result
-}
-
-// parseLoginTime extracts the login time from `who` fields, supporting
-// "YYYY-MM-DD HH:MM" and "Mon DD HH:MM".
-func parseLoginTime(fields []string) (time.Time, bool) {
-	if t, err := time.ParseInLocation("2006-01-02 15:04", fields[2]+" "+fields[3], time.Local); err == nil {
-		return t, true
-	}
-	if len(fields) >= 5 {
-		// Short form omits the year. time.Parse fills in year 0, so rebuild
-		// with time.Date to get the current year's zone offset.
-		t, err := time.ParseInLocation("Jan 2 15:04", fields[2]+" "+fields[3]+" "+fields[4], time.Local)
-		if err != nil {
-			return time.Time{}, false
-		}
-		now := time.Now()
-		t = time.Date(now.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, time.Local)
-		if t.After(now) { // Dec 31/Jan 1 boundary: who omits the year
-			t = t.AddDate(-1, 0, 0)
-		}
-		return t, true
-	}
-	return time.Time{}, false
+	return loggedInUsersFromSessions(getLoginSessions())
 }
 
 // desktopUser picks the desktop user from the graphical sessions, skipping the
@@ -335,10 +286,6 @@ func desktopUser(sessions []graphicalSession) string {
 		}
 	}
 	return ""
-}
-
-func getCurrentDesktopUser() string {
-	return desktopUser(getGraphicalSessions())
 }
 
 // getLocalIP returns the address the server should use to reach this host.

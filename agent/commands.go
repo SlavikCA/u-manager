@@ -13,6 +13,7 @@ import (
 type CommandResult struct {
 	ComputerID int    `json:"computer_id"`
 	Success    bool   `json:"success"`
+	InProgress bool   `json:"in_progress,omitempty"` // succeeded, but the effect is still completing
 	Message    string `json:"message,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
@@ -235,6 +236,14 @@ func allowedResult(username string, err error) CommandResult {
 // the display manager or the remote stack sees the session end. Processes of
 // that user running outside a session (a lingering user service, for instance)
 // keep running; kill-user is the operation that reaches everything.
+//
+// terminate-user returns once the stop is requested, while a desktop session
+// can take tens of seconds to drain (Brave/MATE ignore SIGTERM for a while).
+// Every remaining user-class session is therefore force-killed after the
+// graceful request, and the result is marked InProgress until the next
+// heartbeat no longer reports the user as logged in. This keeps the button
+// honest instead of claiming the logout finished while the session is still
+// closing.
 func runLogoutUser(username string) CommandResult {
 	out, err := runCommand("loginctl", "terminate-user", username)
 	if err != nil {
@@ -251,9 +260,28 @@ func runLogoutUser(username string) CommandResult {
 			Error:   fmt.Sprintf("failed to logout user %s: %s (%v)", username, strings.TrimSpace(string(out)), err),
 		}
 	}
+
+	remaining := userSessions(getLoginSessions(), username)
+	if len(remaining) == 0 {
+		return CommandResult{
+			Success: true,
+			Message: fmt.Sprintf("User %s has been logged out", username),
+		}
+	}
+
+	sessionIDs := make([]string, 0, len(remaining))
+	for _, session := range remaining {
+		sessionIDs = append(sessionIDs, session.ID)
+	}
+	args := append([]string{"kill-session", "--signal=SIGKILL", "--kill-whom=all"}, sessionIDs...)
+	if killOut, killErr := runCommand("loginctl", args...); killErr != nil {
+		log.Printf("Force killing session(s) %s of user %s failed: %s (%v)", strings.Join(sessionIDs, ", "), username, strings.TrimSpace(string(killOut)), killErr)
+	}
+
 	return CommandResult{
-		Success: true,
-		Message: fmt.Sprintf("User %s has been logged out", username),
+		Success:    true,
+		InProgress: true,
+		Message:    fmt.Sprintf("Logout requested for user %s; waiting for session(s) %s to close", username, strings.Join(sessionIDs, ", ")),
 	}
 }
 

@@ -3,73 +3,138 @@ package main
 import (
 	"net"
 	"os/exec"
-	"strings"
 	"testing"
 	"time"
 )
 
 func localTime(t *testing.T, value string) time.Time {
 	t.Helper()
-	parsed, err := time.ParseInLocation("2006-01-02 15:04", value, time.Local)
+	parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, time.Local)
 	if err != nil {
 		t.Fatalf("bad expected time %q: %v", value, err)
 	}
 	return parsed
 }
 
-func TestParseLoggedInUsers(t *testing.T) {
-	now := time.Now()
-	// Mix of ISO ("YYYY-MM-DD HH:MM") and short ("Mon DD HH:MM") formats,
-	// a GDM "(login screen)" greeter entry, and malformed lines.
-	input := "slavik   seat0        Aug 30 00:05 (login screen)\n" +
-		"slavik   :1           2026-08-30 00:05 (:1)\n" +
-		"slavik   pts/0       2026-08-30 01:02   192.168.1.10\n" +
-		"jane     pts/1       Aug 29 23:15   10.0.0.5\n" +
-		"bob      pts/2       Aug  5 10:05\n" +
-		"reboot   system boot 2026-08-29 06:12\n" +
-		"malformed\n" +
-		"user2    pts/3       2026-08-30\n"
+// Real `loginctl show-session` output on Debian 13: user, greeter and per-user
+// manager sessions all show up, and only the user-class sessions are people.
+const sampleLogindSessions = `Id=1
+Name=lightdm
+Timestamp=Fri 2026-12-11 17:19:34 EST
+Display=
+Type=unspecified
+Class=manager-early
+State=active
 
-	got := parseLoggedInUsers(strings.NewReader(input))
+Id=c7
+Name=lightdm
+Timestamp=Fri 2026-12-11 17:19:34 EST
+Display=:2
+Type=x11
+Class=greeter
+State=active
 
-	if len(got) != 3 {
-		t.Fatalf("expected 3 users, got %d: %v", len(got), got)
+Id=37
+Name=simon
+Timestamp=Fri 2026-12-11 13:11:43 EST
+Display=:0
+Type=x11
+Class=user
+State=active
+
+Id=45
+Name=root
+Timestamp=Fri 2026-12-11 13:45:01 EST
+Display=
+Type=unspecified
+Class=user
+State=online
+
+Id=38
+Name=simon
+Timestamp=Fri 2026-12-11 13:15:00 EST
+Display=
+Type=tty
+Class=user
+State=online
+
+Id=46
+Name=root
+Timestamp=Fri 2026-12-11 13:45:01 EST
+Display=
+Type=unspecified
+Class=manager-early
+State=active
+`
+
+func TestParseLoginSessions(t *testing.T) {
+	sessions := parseLoginSessions(sampleLogindSessions)
+	if len(sessions) != 6 {
+		t.Fatalf("want 6 sessions, got %d: %+v", len(sessions), sessions)
 	}
 
-	// Earliest real session wins; the "(login screen)" entry must not count.
-	if !got["slavik"].Equal(localTime(t, "2026-08-30 00:05")) {
-		t.Errorf("slavik = %v, want 2026-08-30 00:05", got["slavik"])
+	simon := sessions[2]
+	if simon.ID != "37" || simon.Username != "simon" || simon.Class != "user" || simon.Type != "x11" || simon.Display != ":0" {
+		t.Fatalf("unexpected session parse: %+v", simon)
 	}
-	// Short form: year is assumed to be the current one.
-	wantJane := time.Date(now.Year(), time.August, 29, 23, 15, 0, 0, time.Local)
-	if !got["jane"].Equal(wantJane) {
-		t.Errorf("jane = %v, want %v", got["jane"], wantJane)
+	if !simon.LoginTime.Equal(localTime(t, "2026-12-11 13:11:43")) {
+		t.Errorf("login time = %v, want 2026-12-11 13:11:43", simon.LoginTime)
 	}
-	// Single-digit day (space-padded in `who` output).
-	wantBob := time.Date(now.Year(), time.August, 5, 10, 5, 0, 0, time.Local)
-	if !got["bob"].Equal(wantBob) {
-		t.Errorf("bob = %v, want %v", got["bob"], wantBob)
-	}
-	if _, ok := got["reboot"]; ok {
-		t.Error("reboot line should be skipped")
-	}
-	if _, ok := got["user2"]; ok {
-		t.Error("line without a parseable date/time should be skipped")
+	if sessions[0].Class != "manager-early" || sessions[1].Class != "greeter" {
+		t.Errorf("classes lost: %+v", sessions)
 	}
 }
-func TestParseLoggedInUsersEmpty(t *testing.T) {
-	if got := parseLoggedInUsers(strings.NewReader("")); len(got) != 0 {
-		t.Fatalf("expected no users, got %v", got)
+
+func TestParseSessionIDs(t *testing.T) {
+	got := parseSessionIDs(" 2 2006 slavik seat0 1889 user - yes 18h ago\nc7 109 lightdm seat0 455027 greeter - no -\n\n")
+	if len(got) != 2 || got[0] != "2" || got[1] != "c7" {
+		t.Fatalf("ids = %v, want [2 c7]", got)
 	}
 }
 
-// TestGetLoggedInUsersLive exercises the real `who` binary and locale
-// pinning; skips where `who` is unavailable.
+func TestLoggedInUsersFromSessions(t *testing.T) {
+	got := loggedInUsersFromSessions(parseLoginSessions(sampleLogindSessions))
+
+	if len(got) != 2 {
+		t.Fatalf("want simon and root, got %d: %v", len(got), got)
+	}
+	// Earliest user session wins; the second simon session is excluded from the
+	// minimum but still counts as logged in.
+	if !got["simon"].Equal(localTime(t, "2026-12-11 13:11:43")) {
+		t.Errorf("simon = %v, want 2026-12-11 13:11:43", got["simon"])
+	}
+	// SSH/tty sessions have no display but are still real logins.
+	if _, ok := got["root"]; !ok {
+		t.Error("root SSH session should count as logged in")
+	}
+	// The greeter and the per-user manager are not users.
+	if _, ok := got["lightdm"]; ok {
+		t.Error("lightdm greeter/manager sessions must not count as logged in")
+	}
+}
+
+func TestLoggedInUsersFromSessionsKeepsUnknownTimestampLoggedIn(t *testing.T) {
+	got := loggedInUsersFromSessions([]loginSession{
+		{ID: "45", Username: "root", Class: "user", State: "online"},
+	})
+	if _, ok := got["root"]; !ok {
+		t.Fatal("root should be logged in even without a timestamp")
+	}
+	if !got["root"].IsZero() {
+		t.Errorf("timestamp = %v, want zero", got["root"])
+	}
+}
+
+// TestGetLoggedInUsersLive exercises the real loginctl binary; skips where it
+// is unavailable or logind cannot be reached.
 func TestGetLoggedInUsersLive(t *testing.T) {
-	if _, err := exec.LookPath("who"); err != nil {
-		t.Skip("who not available")
+	if _, err := exec.LookPath("loginctl"); err != nil {
+		t.Skip("loginctl not available")
 	}
 	for user, login := range getLoggedInUsers() {
+		if login.IsZero() {
+			continue
+		}
 		d := time.Since(login)
 		if d < -time.Hour || d > 400*24*time.Hour {
 			t.Errorf("user %s login time %v is implausible", user, login)

@@ -48,14 +48,15 @@ func startHeartbeatLoop(cfg *Config) {
 
 func sendHeartbeat(cfg *Config) {
 	hostname, _ := os.Hostname()
+	sessions := getLoginSessions()
 
 	req := HeartbeatRequest{
 		ComputerID:         cfg.ComputerID,
 		Hostname:           hostname,
 		IPAddress:          getLocalIP(cfg.ServerURL),
 		AgentVersion:       agentVersion,
-		CurrentDesktopUser: getCurrentDesktopUser(),
-		Users:              getUsers(),
+		CurrentDesktopUser: desktopUser(graphicalSessionsFromLogin(sessions)),
+		Users:              getUsersFromSessions(sessions),
 	}
 
 	data, err := json.Marshal(req)

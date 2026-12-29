@@ -60,6 +60,19 @@ the user's processes, which is what makes it safe on a shared machine:
   for instance) are left alone. `loginctl kill-user` is the operation that
   reaches them, and that is not what a logout should do.
 
+After `terminate-user` the agent finds the user's remaining user-class sessions
+(`Class` starts with `user`; greeters and per-user managers are excluded) and
+force-kills them with `loginctl kill-session --signal=SIGKILL --kill-whom=all`.
+A desktop session with stubborn processes can otherwise take ~30 seconds to
+drain after SIGTERM. The result is reported as `in_progress`; the server marks
+the command completed only when a later heartbeat no longer reports the user as
+logged in, and the UI shows a disabled "Logging out..." button meanwhile.
+
+Login status and the current desktop user come from the same logind session
+list, not from `who`: Debian 13 has no utmp, coreutils synthesises `who` from
+logind in a format that breaks SSH session parsing, and the greeter would
+otherwise be indistinguishable from a real desktop user.
+
 Note that logind keys sessions by uid, so two accounts sharing one uid are one
 user to it. `loginctl list-sessions` shows the uid of every session;
 `getent passwd | awk -F: '$3>=1000 && $3<65534 {print $3}' | sort | uniq -d`
@@ -79,7 +92,8 @@ sudo lum-agent --server-url http://SERVER:3000 --token TOKEN --screenshots
 The capture method is selected with `--screenshot-method` (stored as
 `screenshot_method` in `/etc/linux-user-manager/config.json`, default `xlib`):
 
-- `xlib` — grabs the X11 display directly from the Go binary (works on Debian).
+- `xlib` — grabs the X11 display directly from the Go binary (works on Debian),
+  picking the most recently logged-in user-class graphical session from logind.
 - `console` — runs the bundled `console-shot.sh` (loginctl + runuser + scrot),
   which screenshots the active console session as that session's user
   (works on Ubuntu). Requires `scrot` to be installed on the target machine.
@@ -93,7 +107,7 @@ sudo lum-agent --server-url http://SERVER:3000 --token TOKEN --screenshots --scr
 ## Publishing a release
 
 ```
-git tag agent-v2.2.1
+git tag agent-v2.3.0
 git push --tags
 ```
 
